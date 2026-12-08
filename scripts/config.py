@@ -122,7 +122,7 @@ OPTIMIZED_HYPERPARAMS = {
         'lambda_reg': 1e-05,
         'lr': 0.00018,
         'lr_encoder_ratio': 0.15,
-        'late_fusion_mode': 'max',
+        'late_fusion_mode': 'weighted',
         'modality_dropout_p': 0.05,
         'weight_decay': 4e-05,
     },

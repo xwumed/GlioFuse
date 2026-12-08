@@ -11,7 +11,7 @@ from typing import Optional
 
 # 导入核心模块和配置
 from options import get_base_parser, parse_gpuids, print_options, normalize_mode, to_simplified_mode
-from config import BASELINE_EXPERIMENTS, OPTIMIZED_HYPERPARAMS, EXTERNAL_DATA_DIR, CV_SPLITS_DIR, N_SPLITS, RESULTS_DIR
+from config import BASELINE_EXPERIMENTS, OPTIMIZED_HYPERPARAMS, EXTERNAL_DATA_DIR, CV_SPLITS_DIR, N_SPLITS, RESULTS_DIR, CHECKPOINTS_DIR
 from logger_manager import LoggerManager
 from data_loaders import MriWsiDataset
 from networks import define_net
@@ -260,6 +260,405 @@ def evaluate_folds_on_external(opt_exp, external_test_data_raw, logger):
     return mean_cindex, std_cindex, mean_iauc, std_iauc, mean_ibrier, std_ibrier, timepoint_auc_stats, aggregated_results
 
 
+def compute_oof_cutoff_with_standardization(opt_exp, logger):
+    """
+    基于OOF预测计算标准化的截断值，可应用于aggregated预测。
+    
+    策略：
+    1. 收集所有fold的OOF预测（验证集预测，无偏）
+    2. 计算OOF预测的均值、标准差和中位数截断值
+    3. 生成开发队列的aggregated预测
+    4. 将OOF截断值标准化并转换到aggregated空间
+    5. 保存截断值信息
+    
+    返回：包含截断值信息的字典
+    """
+    logger.info(f"\n{'='*80}")
+    logger.info(f"📊 Computing OOF-based cutoff with standardization for {opt_exp.model_name}")
+    logger.info(f"{'='*80}")
+    
+    model_dir = os.path.join(opt_exp.checkpoints_dir, opt_exp.exp_name, opt_exp.model_name)
+    
+    # 第1步：收集所有OOF预测
+    all_oof_predictions = []
+    all_oof_survtimes = []
+    all_oof_censors = []
+    oof_sample_count = 0
+    
+    for k in range(N_SPLITS):
+        oof_path = os.path.join(model_dir, f'split_{k}_oof_predictions.pkl')
+        if not os.path.exists(oof_path):
+            logger.warning(f"OOF predictions not found for fold {k}, skipping")
+            continue
+        
+        with open(oof_path, 'rb') as f:
+            oof_data = pickle.load(f)
+        
+        all_oof_predictions.extend(oof_data['risk_predictions'])
+        all_oof_survtimes.extend(oof_data['survival_times'])
+        all_oof_censors.extend(oof_data['censor_status'])
+        oof_sample_count += len(oof_data['risk_predictions'])
+    
+    if oof_sample_count == 0:
+        logger.error("No OOF predictions found! Cannot compute cutoff.")
+        return None
+    
+    all_oof_predictions = np.array(all_oof_predictions)
+    all_oof_survtimes = np.array(all_oof_survtimes)
+    all_oof_censors = np.array(all_oof_censors)
+    
+    logger.info(f"✅ Collected OOF predictions for {oof_sample_count} samples")
+    
+    # === 额外方法：从训练集计算平均截断值（敏感性分析） ===
+    logger.info(f"\n🔬 Sensitivity Analysis: Computing cutoffs from training sets...")
+    train_cutoffs = []
+    
+    for k in range(N_SPLITS):
+        # 加载这个fold的数据
+        split_data_path = os.path.join(CV_SPLITS_DIR, f'split_{k}_data.pkl')
+        with open(split_data_path, 'rb') as f:
+            fold_data = pickle.load(f)
+        
+        # 创建训练集数据集
+        from data_loaders import MriWsiDataset
+        train_dataset_for_scaler = MriWsiDataset(opt_exp, fold_data, split='train')
+        scalers = train_dataset_for_scaler.get_scalers()
+        train_dataset = MriWsiDataset(opt_exp, fold_data, 'train', scalers)
+        
+        # 加载模型
+        model_weights_path = os.path.join(model_dir, f'split_{k}_best_weights.pt')
+        device = torch.device(f'cuda:{opt_exp.gpu_ids[0]}') if opt_exp.gpu_ids and torch.cuda.is_available() else torch.device('cpu')
+        model = define_net(opt_exp, k)
+        model.load_state_dict(torch.load(model_weights_path, map_location='cpu'))
+        model.to(device)
+        
+        # 在训练集上预测
+        _, _, _, _, _, _, _, raw_results = test(opt_exp, model, train_dataset, device)
+        train_predictions, train_survtimes, train_censors = raw_results
+        
+        # 在训练集上找最优截断值
+        from lifelines.statistics import logrank_test
+        candidate_percentiles = np.arange(25, 76, 2.5)
+        candidate_cutoffs = np.percentile(train_predictions, candidate_percentiles)
+        
+        best_chisq_train = 0
+        best_cutoff_train = np.median(train_predictions)
+        
+        for cutoff in candidate_cutoffs:
+            high_risk = (train_predictions >= cutoff)
+            low_risk = ~high_risk
+            
+            if high_risk.sum() < 20 or low_risk.sum() < 20:
+                continue
+            if train_censors[high_risk].sum() < 5 or train_censors[low_risk].sum() < 5:
+                continue
+            
+            try:
+                results = logrank_test(
+                    train_survtimes[high_risk], train_survtimes[low_risk],
+                    train_censors[high_risk], train_censors[low_risk]
+                )
+                if results.test_statistic > best_chisq_train:
+                    best_chisq_train = results.test_statistic
+                    best_cutoff_train = cutoff
+            except:
+                continue
+        
+        train_cutoffs.append(best_cutoff_train)
+        logger.info(f"  Fold {k+1} training cutoff: {best_cutoff_train:.6f} (chi² = {best_chisq_train:.2f})")
+    
+    # 计算平均截断值
+    mean_train_cutoff = np.mean(train_cutoffs)
+    std_train_cutoff = np.std(train_cutoffs)
+    
+    logger.info(f"\n✓ Average training cutoff: {mean_train_cutoff:.6f} ± {std_train_cutoff:.6f}")
+    logger.info(f"  Individual fold cutoffs: {[f'{c:.6f}' for c in train_cutoffs]}")
+    
+    # 第2步：计算OOF统计量
+    oof_mean = np.mean(all_oof_predictions)
+    oof_std = np.std(all_oof_predictions)
+    oof_median = np.median(all_oof_predictions)
+    oof_q25 = np.percentile(all_oof_predictions, 25)
+    oof_q75 = np.percentile(all_oof_predictions, 75)
+    
+    logger.info(f"📈 OOF prediction statistics:")
+    logger.info(f"   Mean: {oof_mean:.4f}, Std: {oof_std:.4f}")
+    logger.info(f"   Median: {oof_median:.4f}, Q25: {oof_q25:.4f}, Q75: {oof_q75:.4f}")
+    
+    # 第2.5步：使用log-rank检验寻找最佳截断值（类似R survminer::surv_cutpoint）
+    logger.info(f"\n🔍 Finding optimal cutoff using maximally selected rank statistics...")
+    logger.info(f"   (Method: identical to R's survminer::surv_cutpoint)")
+    from lifelines.statistics import logrank_test
+    
+    # 参数设置（可调整，类似surv_cutpoint的minprop参数）
+    minprop = 0.25  # 最小分组比例（每组至少25%的样本）
+    min_events_per_group = 5  # 每组至少5个事件
+    
+    n_total = len(all_oof_predictions)
+    min_group_size = int(n_total * minprop)
+    
+    # 🔑 关键改进：使用所有唯一的预测值作为候选截断点（完全数据驱动）
+    # 而不是固定步长（如2.5%），这与R survminer::surv_cutpoint的实现完全一致
+    
+    # 1. 获取所有唯一的预测值并排序
+    unique_predictions = np.unique(all_oof_predictions)
+    
+    # 2. 确定搜索范围：在minprop到(1-minprop)分位数之间
+    lower_bound = np.percentile(all_oof_predictions, minprop * 100)
+    upper_bound = np.percentile(all_oof_predictions, (1 - minprop) * 100)
+    
+    # 3. 筛选在范围内的唯一值作为候选截断点
+    candidate_cutoffs = unique_predictions[(unique_predictions >= lower_bound) & 
+                                           (unique_predictions <= upper_bound)]
+    
+    logger.info(f"   Search range: {minprop*100:.0f}% - {(1-minprop)*100:.0f}% percentiles")
+    logger.info(f"   Lower bound: {lower_bound:.6f}, Upper bound: {upper_bound:.6f}")
+    logger.info(f"   Minimum group size: {min_group_size} samples ({minprop*100:.0f}%)")
+    logger.info(f"   Minimum events per group: {min_events_per_group}")
+    logger.info(f"   Total unique risk scores: {len(unique_predictions)}")
+    logger.info(f"   Candidate cutoffs in range: {len(candidate_cutoffs)}")
+    logger.info(f"   💡 Data-driven: testing ALL unique values (not fixed steps)")
+    
+    best_pvalue = 1.0
+    best_cutoff_oof = oof_median
+    best_percentile = 50
+    best_chisq = 0
+    valid_cutoffs_count = 0
+    
+    for cutoff in candidate_cutoffs:
+        # 根据候选截断值分组
+        high_risk = (all_oof_predictions >= cutoff)
+        low_risk = ~high_risk
+        
+        # 确保两组都满足最小要求
+        n_high = high_risk.sum()
+        n_low = low_risk.sum()
+        events_high = all_oof_censors[high_risk].sum()
+        events_low = all_oof_censors[low_risk].sum()
+        
+        if n_high < min_group_size or n_low < min_group_size:
+            continue
+        if events_high < min_events_per_group or events_low < min_events_per_group:
+            continue
+        
+        valid_cutoffs_count += 1
+        
+        # 进行log-rank检验（最大化统计量）
+        try:
+            results = logrank_test(
+                all_oof_survtimes[high_risk], 
+                all_oof_survtimes[low_risk],
+                all_oof_censors[high_risk], 
+                all_oof_censors[low_risk]
+            )
+            
+            # 寻找卡方值最大的截断值（等价于p值最小）
+            if results.test_statistic > best_chisq:
+                best_chisq = results.test_statistic
+                best_pvalue = results.p_value
+                best_cutoff_oof = cutoff
+        except:
+            continue
+    
+    # 计算最佳截断值对应的百分位数
+    if best_cutoff_oof != oof_median:
+        best_percentile = (all_oof_predictions < best_cutoff_oof).sum() / len(all_oof_predictions) * 100
+    else:
+        best_percentile = 50.0
+    
+    logger.info(f"\n✓ Optimal cutoff identified (from {valid_cutoffs_count} valid candidates):")
+    logger.info(f"   Percentile: {best_percentile:.1f}%")
+    logger.info(f"   Cutoff value: {best_cutoff_oof:.6f}")
+    logger.info(f"   Log-rank chi-square: {best_chisq:.4f}")
+    logger.info(f"   Log-rank p-value: {best_pvalue:.4e}")
+    
+    # 注：未进行多重比较校正（如需要可使用Bonferroni: p_adjusted = p * n_tests）
+    p_bonferroni = min(best_pvalue * valid_cutoffs_count, 1.0) if valid_cutoffs_count > 0 else 1.0
+    logger.info(f"   Bonferroni-adjusted p-value: {p_bonferroni:.4e} (optional, conservative)")
+    
+    # 验证最优截断值的分层效果
+    high_risk_optimal = (all_oof_predictions >= best_cutoff_oof)
+    low_risk_optimal = ~high_risk_optimal
+    logger.info(f"\n   Stratification results:")
+    logger.info(f"   High risk: {high_risk_optimal.sum()} patients ({high_risk_optimal.sum()/len(all_oof_predictions)*100:.1f}%)")
+    logger.info(f"   Low risk: {low_risk_optimal.sum()} patients ({low_risk_optimal.sum()/len(all_oof_predictions)*100:.1f}%)")
+    logger.info(f"   Events (high risk): {all_oof_censors[high_risk_optimal].sum()}/{high_risk_optimal.sum()} ({all_oof_censors[high_risk_optimal].sum()/high_risk_optimal.sum()*100:.1f}%)")
+    logger.info(f"   Events (low risk): {all_oof_censors[low_risk_optimal].sum()}/{low_risk_optimal.sum()} ({all_oof_censors[low_risk_optimal].sum()/low_risk_optimal.sum()*100:.1f}%)")
+    
+    # 第3步：生成开发队列的aggregated预测（估计aggregated分布）
+    logger.info(f"📊 Generating aggregated predictions for development cohort...")
+    
+    # 加载所有fold的数据和模型
+    dev_aggregated_predictions = []
+    dev_patient_ids = []
+    
+    # 从第一个fold获取所有样本的ID
+    split_data_path = os.path.join(CV_SPLITS_DIR, 'split_0_data.pkl')
+    with open(split_data_path, 'rb') as f:
+        fold_0_data = pickle.load(f)
+    
+    # 合并训练集和验证集得到完整的开发队列（注意：在split数据中，'test'就是验证集）
+    dev_cohort_data = {
+        'x_path': np.concatenate([fold_0_data['train']['x_path'], fold_0_data['test']['x_path']], axis=0),
+        'x_rad': np.concatenate([fold_0_data['train']['x_rad'], fold_0_data['test']['x_rad']], axis=0),
+        'e': np.concatenate([fold_0_data['train']['e'], fold_0_data['test']['e']], axis=0),
+        't': np.concatenate([fold_0_data['train']['t'], fold_0_data['test']['t']], axis=0),
+        'g': np.concatenate([fold_0_data['train']['g'], fold_0_data['test']['g']], axis=0),
+    }
+    if 'case_id' in fold_0_data['train']:
+        dev_cohort_data['case_id'] = np.concatenate([
+            fold_0_data['train']['case_id'], 
+            fold_0_data['test']['case_id']
+        ], axis=0)
+    
+    n_dev_samples = len(dev_cohort_data['t'])
+    logger.info(f"   Development cohort size: {n_dev_samples}")
+    
+    # 对每个样本用所有5个模型预测
+    all_fold_predictions_dev = []
+    device = torch.device(f'cuda:{opt_exp.gpu_ids[0]}') if opt_exp.gpu_ids and torch.cuda.is_available() else torch.device('cpu')
+    
+    for k in range(N_SPLITS):
+        # 加载这个fold的数据（用于获取scaler）
+        split_data_path = os.path.join(CV_SPLITS_DIR, f'split_{k}_data.pkl')
+        with open(split_data_path, 'rb') as f:
+            fold_data = pickle.load(f)
+        
+        # 创建数据集以应用正确的scaler
+        from data_loaders import MriWsiDataset
+        train_dataset_for_scaler = MriWsiDataset(opt_exp, fold_data, split='train')
+        scalers = train_dataset_for_scaler.get_scalers()
+        
+        # 将开发队列数据应用scaler
+        dev_dataset = MriWsiDataset(opt_exp, {'test': dev_cohort_data}, 'test', scalers)
+        
+        # 加载模型
+        model_weights_path = os.path.join(model_dir, f'split_{k}_best_weights.pt')
+        model = define_net(opt_exp, k)
+        model.load_state_dict(torch.load(model_weights_path, map_location='cpu'))
+        model.to(device)
+        
+        # 预测
+        _, _, _, _, _, _, _, raw_results = test(opt_exp, model, dev_dataset, device)
+        fold_predictions, _, _ = raw_results
+        all_fold_predictions_dev.append(fold_predictions)
+        
+        logger.info(f"   ✓ Fold {k+1} predictions generated")
+    
+    # 计算aggregated预测（5个fold的平均）
+    dev_aggregated_predictions = np.mean(all_fold_predictions_dev, axis=0)
+    
+    # 第4步：计算aggregated统计量
+    agg_mean = np.mean(dev_aggregated_predictions)
+    agg_std = np.std(dev_aggregated_predictions)
+    agg_median = np.median(dev_aggregated_predictions)
+    
+    logger.info(f"📈 Aggregated prediction statistics (development cohort):")
+    logger.info(f"   Mean: {agg_mean:.4f}, Std: {agg_std:.4f}")
+    logger.info(f"   Median: {agg_median:.4f}")
+    
+    # 第5步：标准化转换（使用最佳截断值和中位数）
+    # 最佳截断值标准化到标准空间
+    oof_optimal_normalized = (best_cutoff_oof - oof_mean) / oof_std
+    cutoff_aggregated_optimal = oof_optimal_normalized * agg_std + agg_mean
+    
+    # 中位数也计算（作为对比）
+    oof_median_normalized = (oof_median - oof_mean) / oof_std
+    cutoff_aggregated_median = oof_median_normalized * agg_std + agg_mean
+    
+    logger.info(f"\n🎯 Summary of Cutoff Values:")
+    logger.info(f"\n   === Method 1: OOF + Standardization (Recommended) ===")
+    logger.info(f"   OOF optimal cutoff: {best_cutoff_oof:.6f} (percentile: {best_percentile:.1f}%)")
+    logger.info(f"   Standardized to aggregated space: {cutoff_aggregated_optimal:.6f}")
+    logger.info(f"   Log-rank chi²: {best_chisq:.4f}, p-value: {best_pvalue:.4e}")
+    logger.info(f"\n   === Method 2: Training Set Average (Sensitivity Analysis) ===")
+    logger.info(f"   Mean training cutoff: {mean_train_cutoff:.6f} ± {std_train_cutoff:.6f}")
+    logger.info(f"   → Can be directly applied to aggregated predictions")
+    logger.info(f"\n   === Comparison ===")
+    logger.info(f"   Difference between methods: {abs(cutoff_aggregated_optimal - mean_train_cutoff):.6f}")
+    logger.info(f"   Relative difference: {abs(cutoff_aggregated_optimal - mean_train_cutoff) / mean_train_cutoff * 100:.2f}%")
+    logger.info(f"\n   === Other References ===")
+    logger.info(f"   OOF median: {oof_median:.6f} → Aggregated: {cutoff_aggregated_median:.6f}")
+    logger.info(f"   Aggregated cohort median: {agg_median:.6f}")
+    
+    # 第6步：保存截断值信息
+    cutoff_info = {
+        'model_name': opt_exp.model_name,
+        'exp_name': opt_exp.exp_name,
+        'oof_statistics': {
+            'mean': float(oof_mean),
+            'std': float(oof_std),
+            'median': float(oof_median),
+            'q25': float(oof_q25),
+            'q75': float(oof_q75),
+            'n_samples': int(oof_sample_count)
+        },
+        'aggregated_statistics': {
+            'mean': float(agg_mean),
+            'std': float(agg_std),
+            'median': float(agg_median),
+            'n_samples': int(n_dev_samples)
+        },
+        'cutoffs': {
+            # 推荐使用：基于OOF log-rank的最佳截断值（类似R surv_cutpoint）
+            'oof_optimal': float(best_cutoff_oof),
+            'oof_optimal_percentile': float(best_percentile),
+            'oof_optimal_normalized': float(oof_optimal_normalized),
+            'aggregated_optimal': float(cutoff_aggregated_optimal),
+            'logrank_chisquare': float(best_chisq),
+            'logrank_pvalue': float(best_pvalue),
+            'logrank_pvalue_bonferroni': float(p_bonferroni),
+            'n_valid_cutoffs_tested': int(valid_cutoffs_count),
+            # 敏感性分析：训练集平均截断值（可直接用于aggregated）
+            'train_mean_cutoff': float(mean_train_cutoff),
+            'train_std_cutoff': float(std_train_cutoff),
+            'train_cutoffs_per_fold': [float(c) for c in train_cutoffs],
+            # 对比：基于中位数的截断值
+            'oof_median': float(oof_median),
+            'oof_median_normalized': float(oof_median_normalized),
+            'aggregated_median': float(cutoff_aggregated_median),
+            'aggregated_cohort_median': float(agg_median)
+        },
+        'stratification_info': {
+            'high_risk_count': int(high_risk_optimal.sum()),
+            'low_risk_count': int(low_risk_optimal.sum()),
+            'high_risk_events': int(all_oof_censors[high_risk_optimal].sum()),
+            'low_risk_events': int(all_oof_censors[low_risk_optimal].sum())
+        }
+    }
+    
+    # 保存为pickle和JSON
+    cutoff_path_pkl = os.path.join(model_dir, 'cutoff_info.pkl')
+    cutoff_path_json = os.path.join(model_dir, 'cutoff_info.json')
+    
+    with open(cutoff_path_pkl, 'wb') as f:
+        pickle.dump(cutoff_info, f)
+    
+    import json
+    with open(cutoff_path_json, 'w') as f:
+        json.dump(cutoff_info, f, indent=2)
+    
+    logger.info(f"\n💾 Cutoff information saved:")
+    logger.info(f"   {cutoff_path_pkl}")
+    logger.info(f"   {cutoff_path_json}")
+    
+    # 提供使用建议
+    logger.info(f"\n📋 Usage Recommendations:")
+    if abs(cutoff_aggregated_optimal - mean_train_cutoff) / mean_train_cutoff < 0.1:
+        logger.info(f"   ✅ Both methods yield similar cutoffs (< 10% difference)")
+        logger.info(f"   → Suggests robust and reliable cutoff values")
+        logger.info(f"   → Recommend: Use Method 1 (aggregated_optimal) for main analysis")
+    else:
+        logger.info(f"   ⚠️  Methods show notable difference (> 10%)")
+        logger.info(f"   → Consider both in sensitivity analysis")
+        logger.info(f"   → Primary: aggregated_optimal (more rigorous)")
+        logger.info(f"   → Secondary: train_mean_cutoff (simpler)")
+    
+    logger.info(f"{'='*80}\n")
+    
+    return cutoff_info
+
+
 def load_external_test_data(logger):
     """加载外部测试集数据。"""
     external_test_path = os.path.join(EXTERNAL_DATA_DIR, 'external_test_data.pkl')
@@ -338,7 +737,14 @@ def main():
         opt = parse_gpuids(opt)
 
         cv_results = run_cv_experiment(opt=opt, parser=base_parser, trial=None)
+        
+        # 计算基于OOF的标准化截断值
+        cutoff_info = compute_oof_cutoff_with_standardization(opt, logger)
+        
         mean_ext_ci, std_ext_ci, mean_ext_iauc, std_ext_iauc, mean_ext_ibrier, std_ext_ibrier, timepoint_auc_stats, aggregated_results = evaluate_folds_on_external(opt, external_data_raw, logger)
+        
+        # 保存cutoff_info供后续使用
+        opt._cutoff_info = cutoff_info
 
         result_dict = {
             'Model Architecture': exp_config['name'], 
@@ -364,6 +770,20 @@ def main():
         result_dict['External Test I-Brier (Aggregated)'] = aggregated_results['ibrier']
         for timepoint, auc_value in aggregated_results['timepoint_aucs'].items():
             result_dict[f'External Test {timepoint} AUC (Aggregated)'] = auc_value
+        
+        # 添加截断值信息
+        if hasattr(opt, '_cutoff_info') and opt._cutoff_info:
+            cutoff_info = opt._cutoff_info
+            result_dict['Cutoff (OOF Optimal)'] = cutoff_info['cutoffs']['aggregated_optimal']
+            result_dict['Cutoff (Training Mean)'] = cutoff_info['cutoffs']['train_mean_cutoff']
+            result_dict['Cutoff Percentile'] = cutoff_info['cutoffs']['oof_optimal_percentile']
+            result_dict['Logrank Chi-square'] = cutoff_info['cutoffs']['logrank_chisquare']
+            result_dict['Logrank P-value'] = cutoff_info['cutoffs']['logrank_pvalue']
+            result_dict['High Risk Count'] = cutoff_info['stratification_info']['high_risk_count']
+            result_dict['Low Risk Count'] = cutoff_info['stratification_info']['low_risk_count']
+            result_dict['High Risk Events'] = cutoff_info['stratification_info']['high_risk_events']
+            result_dict['Low Risk Events'] = cutoff_info['stratification_info']['low_risk_events']
+        
         all_final_results.append(result_dict)
 
     # 4. 【核心修改】生成最终报告
@@ -379,32 +799,42 @@ def main():
             'Model Architecture', 
             'CV Train C-Index', 
             'CV Val C-Index', 
-            'CV Val Std', # 【新增】
-            'CV Train I-AUC',  # 【新增I-AUC】
-            'CV Val I-AUC',    # 【新增I-AUC】
-            'CV Train I-Brier',  # 【新增I-Brier】
-            'CV Val I-Brier',    # 【新增I-Brier】
+            'CV Val Std',
+            'CV Train I-AUC',
+            'CV Val I-AUC',
+            'CV Train I-Brier',
+            'CV Val I-Brier',
             'External Test C-Index', 
             'External Test Std',
-            'External Test C-Index (Aggregated)',  # 【新增聚合C-Index】
-            'External Test I-AUC',      # 【新增外部测试I-AUC】
-            'External Test I-AUC Std',   # 【新增外部测试I-AUC标准差】
-            'External Test I-AUC (Aggregated)',    # 【新增聚合I-AUC】
-            'External Test I-Brier',      # 【新增外部测试I-Brier】
-            'External Test I-Brier Std',   # 【新增外部测试I-Brier标准差】
-            'External Test I-Brier (Aggregated)',  # 【新增聚合I-Brier】
-            'External Test 1-year AUC',    # 【新增1年AUC】
-            'External Test 1-year AUC Std', # 【新增1年AUC标准差】
-            'External Test 1-year AUC (Aggregated)', # 【新增聚合1年AUC】
-            'External Test 2-year AUC',    # 【新增2年AUC】
-            'External Test 2-year AUC Std', # 【新增2年AUC标准差】
-            'External Test 2-year AUC (Aggregated)', # 【新增聚合2年AUC】
-            'External Test 3-year AUC',    # 【新增3年AUC】
-            'External Test 3-year AUC Std', # 【新增3年AUC标准差】
-            'External Test 3-year AUC (Aggregated)', # 【新增聚合3年AUC】
-            'External Test 5-year AUC',    # 【新增5年AUC】
-            'External Test 5-year AUC Std',  # 【新增5年AUC标准差】
-            'External Test 5-year AUC (Aggregated)'  # 【新增聚合5年AUC】
+            'External Test C-Index (Aggregated)',
+            'External Test I-AUC',
+            'External Test I-AUC Std',
+            'External Test I-AUC (Aggregated)',
+            'External Test I-Brier',
+            'External Test I-Brier Std',
+            'External Test I-Brier (Aggregated)',
+            'External Test 1-year AUC',
+            'External Test 1-year AUC Std',
+            'External Test 1-year AUC (Aggregated)',
+            'External Test 2-year AUC',
+            'External Test 2-year AUC Std',
+            'External Test 2-year AUC (Aggregated)',
+            'External Test 3-year AUC',
+            'External Test 3-year AUC Std',
+            'External Test 3-year AUC (Aggregated)',
+            'External Test 5-year AUC',
+            'External Test 5-year AUC Std',
+            'External Test 5-year AUC (Aggregated)',
+            # 【新增截断值列】
+            'Cutoff (OOF Optimal)',
+            'Cutoff (Training Mean)',
+            'Cutoff Percentile',
+            'Logrank Chi-square',
+            'Logrank P-value',
+            'High Risk Count',
+            'Low Risk Count',
+            'High Risk Events',
+            'Low Risk Events'
         ]
         
         # 确保所有需要的列都存在，以防万一
@@ -420,6 +850,74 @@ def main():
         report_path = os.path.join(RESULTS_DIR, f'{EVALUATION_NAME}_complete_report.csv')
         df.to_csv(report_path, index=False, float_format="%.4f")
         logger.info(f"\nComplete report saved to: {report_path}")
+        
+        # === 生成单独的截断值汇总表 ===
+        if 'Cutoff (OOF Optimal)' in df.columns:
+            logger.info("\n" + "="*120)
+            logger.info("--- Cutoff Values Summary ---")
+            logger.info("="*120 + "\n")
+            
+            cutoff_cols = [
+                'Model Architecture',
+                'Cutoff (OOF Optimal)',
+                'Cutoff (Training Mean)', 
+                'Cutoff Percentile',
+                'Logrank Chi-square',
+                'Logrank P-value',
+                'High Risk Count',
+                'Low Risk Count',
+                'High Risk Events',
+                'Low Risk Events'
+            ]
+            
+            df_cutoff = df[cutoff_cols].copy()
+            
+            # 计算额外信息
+            df_cutoff['High Risk %'] = (df_cutoff['High Risk Count'] / 
+                                        (df_cutoff['High Risk Count'] + df_cutoff['Low Risk Count']) * 100)
+            df_cutoff['Event Rate (High)'] = (df_cutoff['High Risk Events'] / 
+                                               df_cutoff['High Risk Count'] * 100)
+            df_cutoff['Event Rate (Low)'] = (df_cutoff['Low Risk Events'] / 
+                                              df_cutoff['Low Risk Count'] * 100)
+            df_cutoff['Cutoff Difference (%)'] = abs(
+                (df_cutoff['Cutoff (OOF Optimal)'] - df_cutoff['Cutoff (Training Mean)']) / 
+                df_cutoff['Cutoff (Training Mean)'] * 100
+            )
+            
+            # 打印截断值汇总（简化版，仅显示）
+            logger.info("\n" + df_cutoff.to_string(index=False, float_format="%.4f"))
+            logger.info("\n" + "="*120)
+            
+            # 生成完整版截断值汇总表（包含所有42列信息）
+            logger.info(f"\n📊 Generating complete cutoff summary (42 columns)...")
+            try:
+                from generate_cutoff_summary import generate_full_cutoff_summary
+                cutoff_report_path = os.path.join(RESULTS_DIR, f'{EVALUATION_NAME}_cutoff_summary.csv')
+                df_full = generate_full_cutoff_summary(EVALUATION_NAME, RESULTS_DIR, CHECKPOINTS_DIR, logger)
+                logger.info(f"✅ Complete cutoff summary saved to: {cutoff_report_path}")
+                
+                # 从完整表中提取一致性分析需要的数据
+                if df_full is not None and 'Cutoff Difference (%)' in df_full.columns:
+                    avg_diff = df_full['Cutoff Difference (%)'].mean()
+                else:
+                    avg_diff = df_cutoff['Cutoff Difference (%)'].mean()
+            except Exception as e:
+                logger.warning(f"⚠️  Could not generate complete cutoff summary: {e}")
+                logger.info(f"   You can manually generate it later using:")
+                logger.info(f"   python scripts/generate_cutoff_summary.py --exp_name {EVALUATION_NAME}")
+                avg_diff = df_cutoff['Cutoff Difference (%)'].mean()
+            
+            # 分析截断值一致性
+            logger.info("\n📊 Cutoff Consistency Analysis:")
+            logger.info(f"  Average difference between OOF and Training methods: {avg_diff:.2f}%")
+            
+            if avg_diff < 10:
+                logger.info(f"  ✅ Excellent consistency across methods (< 10%)")
+            elif avg_diff < 20:
+                logger.info(f"  ✓ Good consistency across methods (< 20%)")
+            else:
+                logger.info(f"  ⚠️  Notable variation between methods (> 20%)")
+                logger.info(f"     Consider examining individual models")
 
 if __name__ == '__main__':
     main()

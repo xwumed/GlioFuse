@@ -83,13 +83,30 @@ class CrossValidationManager:
             # --- 【核心修改】在训练集和验证集上进行最终评估 ---
             train_dataset, val_dataset, _ = create_standardized_datasets(self.opt, fold_data_dict)
             
-            # 在验证集上评估
-            _, cindex_val, pvalue_val, _, iauc_val, ibrier_val, timepoint_aucs_val, _ = test(self.opt, model, val_dataset, self.device)
+            # 在验证集上评估（同时保存OOF预测）
+            _, cindex_val, pvalue_val, _, iauc_val, ibrier_val, timepoint_aucs_val, raw_results_val = test(self.opt, model, val_dataset, self.device)
             print(f"  - Final evaluation on validation set: C-Index = {cindex_val:.4f}, I-AUC = {iauc_val:.4f}, I-Brier = {ibrier_val:.4f}")
 
             # 在训练集上评估
             _, cindex_train, _, _, iauc_train, ibrier_train, timepoint_aucs_train, _ = test(self.opt, model, train_dataset, self.device)
             print(f"  - Final evaluation on training set:   C-Index = {cindex_train:.4f}, I-AUC = {iauc_train:.4f}, I-Brier = {ibrier_train:.4f}")
+            
+            # 保存OOF预测（验证集预测）用于后续计算截断值
+            risk_pred_val, survtime_val, censor_val = raw_results_val
+            oof_data = {
+                'fold': k,
+                'val_indices': fold_data_dict.get('val_indices', None),  # 验证集样本索引
+                'risk_predictions': risk_pred_val,
+                'survival_times': survtime_val,
+                'censor_status': censor_val
+            }
+            # 保存到模型目录
+            expr_dir = os.path.join(self.opt.checkpoints_dir, self.opt.exp_name, self.opt.model_name)
+            os.makedirs(expr_dir, exist_ok=True)
+            oof_path = os.path.join(expr_dir, f'split_{k}_oof_predictions.pkl')
+            with open(oof_path, 'wb') as f:
+                pickle.dump(oof_data, f)
+            print(f"  - OOF predictions saved to: {oof_path}")
             
             # 记录结果
             self.results['train_cindices'].append(cindex_train) # 【新增】
